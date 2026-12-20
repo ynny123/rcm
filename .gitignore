@@ -1,3 +1,10 @@
+# Wan 1.3B fork additions. Ignore local data only at the repository root.
+/rcm_ckpt/
+/datasets/
+*.pth
+*.safetensors
+*.ckpt
+
 # Misc
 outputs/
 output/

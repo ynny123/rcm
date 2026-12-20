@@ -1,3 +1,18 @@
+## Wan2.1 1.3B sCM training
+
+This fork adds a single-node sCM training script, optional time weighting and VBench evaluation to [NVlabs/rcm](https://github.com/NVlabs/rcm). See [WAN1P3.md](WAN1P3.md) for the Chinese setup guide, checkpoint names, data format and training commands.
+
+Place the three training files in `rcm_ckpt/` and the 480p dataset shards in `datasets/`. Weights and training data are distributed separately.
+
+```bash
+python run_wan1p3.py ./datasets --gpus 1 --stage train --check
+python run_wan1p3.py ./datasets --gpus 1 --stage train --time-weight cos --out outputs/wan_scm_cos
+```
+
+The second command runs 20,000 updates with a global batch of 256. For a short test, add `--global-batch 1 --steps 5` and choose a fresh output directory. Use `--time-weight original` for the baseline.
+
+---
+
 <h1 align="center"> rCM: Score-Regularized Continuous-Time Consistency Model </h1>
 <h1 align="center"> Causal-rCM: A Unified Teacher-Forcing and Self-Forcing Open Recipe for Streaming Video Generation and Interactive World Models </h1>
 <h3 align="center"> 🚀State-of-the-Art JVP-Based Diffusion Distillation · Few-Step Video Generation · Scaling Up sCM/MeanFlow · Causal/Autoregressive Extension </h3>
