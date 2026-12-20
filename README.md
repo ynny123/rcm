@@ -1,15 +1,55 @@
-## Wan2.1 1.3B sCM training
+## Wan2.1 1.3B sCM 启动命令
 
-This fork adds a single-node sCM training script, optional time weighting and VBench evaluation to [NVlabs/rcm](https://github.com/NVlabs/rcm). See [WAN1P3.md](WAN1P3.md) for the Chinese setup guide, checkpoint names, data format and training commands.
-
-Place the three training files in `rcm_ckpt/` and the 480p dataset shards in `datasets/`. Weights and training data are distributed separately.
+在仓库根目录运行。先按[环境说明](WAN1P3.md#环境)安装依赖，将三个权重放入 [rcm_ckpt/](rcm_ckpt/)，把 480p 数据分片放入 [datasets/](datasets/)。仓库只提供放置说明，权重和数据需另行下载。
 
 ```bash
-python run_wan1p3.py ./datasets --gpus 1 --stage train --check
-python run_wan1p3.py ./datasets --gpus 1 --stage train --time-weight cos --out outputs/wan_scm_cos
+python run_wan1p3.py ./datasets \
+    --gpus 1 \
+    --stage train \
+    --global-batch 256 \
+    --steps 20000 \
+    --time-weight cos \
+    --save-every 500 \
+    --out outputs/wan_scm_cos
 ```
 
-The second command runs 20,000 updates with a global batch of 256. For a short test, add `--global-batch 1 --steps 5` and choose a fresh output directory. Use `--time-weight original` for the baseline.
+- 用 `--gpus` 指定单机卡数。全局 batch 为 256 时，单卡每次更新累积 256 个微批，8 卡每卡累积 32 个。
+- 首次运行可在命令末尾加 `--check` 检查输入。单卡短测可将参数改成 `--global-batch 1 --steps 5 --out outputs/wan_smoke`。
+- `--time-weight cos` 启用角时间加权。复现基线时使用 `--time-weight original` 并更换输出目录。
+
+### 日志与检查点
+
+上面的命令将文件写到 `outputs/wan_scm_cos/`。省略 `--out` 时默认写到 `outputs/wan1p3_scm/`，路径相对于启动命令所在目录。
+
+| 文件 | 写入时间及用途 |
+|---|---|
+| `train.jsonl` | 每次优化器更新后追加一行，记录步数、loss、切向范数、梯度范数、耗时和显存 |
+| `latest.pt` | 默认每 500 次更新和最后一步覆盖保存一次，包含学生参数、AdamW 状态、EMA、步数、数据位置和配置 |
+| `ema.pth` | 训练结束导出，用于推理和评估 |
+
+用 `tail -f outputs/wan_scm_cos/train.jsonl` 跟踪指标。微批进度和启动信息输出到终端。
+
+### 断点续训
+
+保持原来的 `--out` 和训练配置，添加 `--resume`。脚本读取该目录的 `latest.pt`，先打印已完成和剩余步数，再从下一步开始。
+
+```bash
+python run_wan1p3.py ./datasets \
+    --gpus 1 \
+    --stage train \
+    --global-batch 256 \
+    --steps 20000 \
+    --time-weight cos \
+    --save-every 500 \
+    --out outputs/wan_scm_cos \
+    --resume
+```
+
+`--steps` 表示目标总步数。若断点为第 5,000 步，以上命令还会训练 15,000 步。加上 `--check` 可以只检查断点和输入。保持卡数、权重路径、数据分片、全局 batch 和时间加权方式一致。
+
+中断后会从最近一次成功保存的位置重算未保存的更新，追加日志中可能出现重复步号。首次保存前中断时没有可恢复的断点。单卡长任务可按需调小 `--save-every`。
+
+本分支在 [NVlabs/rcm](https://github.com/NVlabs/rcm) 基础上增加了单节点训练入口。更多配置、推导和 VBench 用法见 [WAN1P3.md](WAN1P3.md)。
 
 ---
 

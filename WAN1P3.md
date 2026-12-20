@@ -8,7 +8,7 @@
 
 ```bash
 python run_wan1p3.py ./datasets --gpus 1 --stage train --check
-python run_wan1p3.py ./datasets --gpus 1 --stage train --time-weight cos --out outputs/wan_cos
+python run_wan1p3.py ./datasets --gpus 1 --stage train --time-weight cos --out outputs/wan_scm_cos
 ```
 
 第一条命令显示权重路径并检查输入。第二条启动训练，默认全局 batch 为 256，训练 20,000 步。仅有三个训练文件时请保留 `--stage train`，省略时还会检查评估资源。
@@ -130,6 +130,15 @@ $$
 ## 输出和续跑
 
 `--out` 默认指向当前工作目录下的 `outputs/wan1p3_scm`。
+
+按首页命令启动的任务，在相同环境下执行以下两条命令可先检查断点，再恢复训练。
+
+```bash
+python run_wan1p3.py ./datasets --gpus 1 --stage train --time-weight cos --out outputs/wan_scm_cos --resume --check
+python run_wan1p3.py ./datasets --gpus 1 --stage train --time-weight cos --out outputs/wan_scm_cos --resume
+```
+
+检查时读取 `latest.pt` 的训练配置和数据位置，显示已训练步数和剩余步数。真正启动训练时再加载学生权重、优化器和 EMA。若中断发生在第一次存档前，请换用新目录重新开始。
 
 - `train.jsonl` 每次更新记录加权后的 `loss`、原始 `unweighted_loss`、平均倍率 `mean_weight`、模式 `time_weight`、归一化前切向 L2、角时间均值、预热比例、梯度范数和显存。切向 L2 远大于 0.1 时，未加权损失接近 100。
 - `latest.pt` 每隔 `--save-every` 步及最后一步原子替换，包含 FP32 主参数、AdamW 状态、EMA、步数、数据游标和配方。单份约 22.7 GB，请预留至少约 55 GB 以便临时文件与旧检查点共存，另计视频和评分模型。续跑要求训练配置、卡数和数据一致，`--steps` 指总步数。若从上次存档重算，追加日志里可能有重复步号。

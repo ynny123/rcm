@@ -1,4 +1,4 @@
-"""CPU checks for the Wan sCM time weighting. Run with python -m unittest test_wan1p3_time_weight."""
+"""CPU checks for the Wan sCM runner. Run with python -m unittest test_wan1p3_time_weight."""
 import math
 import io
 from pathlib import Path
@@ -9,7 +9,8 @@ from unittest.mock import patch
 import torch
 
 from rcm.utils.timestep_utils import LogNormal, rf_to_trig_time
-from run_wan1p3 import LOG_MEAN, LOG_STD, options, scm, time_loss_weight
+from run_wan1p3 import (LOG_MEAN, LOG_STD, Stream, atomic_save, load_resume, options,
+                        scm, time_loss_weight, training_recipe)
 
 
 class TimeWeightTests(unittest.TestCase):
@@ -108,6 +109,47 @@ class TimeWeightTests(unittest.TestCase):
                      ["data", "--gpus", "3"]):
             with patch("sys.stderr", io.StringIO()), self.assertRaises(SystemExit):
                 options(args)
+
+    def test_resume_metadata(self):
+        with tempfile.TemporaryDirectory() as folder:
+            a = options(["data", "--gpus", "1", "--out", folder, "--resume", "--stage", "train",
+                         "--time-weight", "cos", "--steps", "10", "--check"])
+            path = a.out / "latest.pt"
+            recipe = training_recipe(a, [])
+            with self.assertRaises(FileNotFoundError):
+                load_resume(a, recipe)
+            ck = dict(step=5, cursor=(1, 0, 2), optimizer={}, master=[], ema=[], names=[], recipe=recipe)
+            atomic_save(ck, path)
+            self.assertEqual(load_resume(a, recipe)["cursor"], (1, 0, 2))
+            for key, value in (("gpus", 8), ("time_weight", "original"), ("data", "other")):
+                with self.assertRaisesRegex(ValueError, key):
+                    load_resume(a, {**recipe, key: value})
+            a.steps = 4
+            with self.assertRaisesRegex(ValueError, "--steps"):
+                load_resume(a, recipe)
+            a.steps = 6
+            del recipe["time_weight"]
+            atomic_save(ck, path)
+            self.assertEqual(load_resume(a, {**recipe, "time_weight": "original"})["step"], 5)
+
+    def test_resume_stream(self):
+        with tempfile.TemporaryDirectory() as folder, patch("run_wan1p3.pairs", side_effect=lambda p: [0, 1, 2]), \
+                patch("run_wan1p3.read_pair", side_effect=lambda f, index: (f.name, index)):
+            paths = [Path(folder) / name for name in ("a.tar", "b.tar")]
+            for path in paths:
+                path.touch()
+            # Rank zero saves the shared position. Resume both ranks across shard and epoch boundaries.
+            streams = [Stream(paths, 42, rank, 2) for rank in range(2)]
+            for stream in streams:
+                stream.take()
+            resumed = [Stream(paths, 42, rank, 2, streams[0].cursor()) for rank in range(2)]
+            try:
+                for _ in range(6):
+                    self.assertEqual([s.take() for s in streams], [s.take() for s in resumed])
+            finally:
+                for stream in streams + resumed:
+                    if stream.handle:
+                        stream.handle.close()
 
     def test_flags(self):
         args = ["ckpt", "data", "1", "ckpt"]

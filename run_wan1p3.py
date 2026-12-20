@@ -50,7 +50,8 @@ def options(argv=None):
     p.add_argument("--cfg", type=float, default=5., help="teacher guidance")
     p.add_argument("--seed", type=int, default=42, help="training seed")
     p.add_argument("--save-every", type=int, default=500, help="refresh latest.pt atomically")
-    p.add_argument("--resume", action="store_true", help="resume from OUT/latest.pt")
+    p.add_argument("--resume", action="store_true",
+                   help="从 --out 下的 latest.pt 续训，--steps 为目标总步数。加 --check 可先检查断点。")
     p.add_argument("--vae", type=Path, help="override VAE checkpoint")
     p.add_argument("--negative", type=Path, help="override negative prompt embedding")
     p.add_argument("--t5", type=Path, help="override umT5 checkpoint")
@@ -82,6 +83,8 @@ def options(argv=None):
             setattr(a, k, v.expanduser().resolve())
     if min(a.steps, a.save_every) < 1 or a.warmup < 0 or a.lr <= 0 or a.sigma_max <= 0 or a.cfg < 1:
         p.error("invalid steps, save interval, warmup, learning rate, sigma or CFG")
+    if a.resume and a.stage not in ("train", "all"):
+        p.error("--resume requires --stage train or all")
     if a.stage in ("train", "all"):
         if a.global_batch < 1 or a.global_batch % a.gpus:
             p.error("--global-batch must be a positive multiple of --gpus")
@@ -315,6 +318,33 @@ def apply_update(master, weights, ema, opt, beta, world):
     return total
 
 
+def training_recipe(a, paths):
+    signature = hashlib.sha256(json.dumps([(p.name, p.stat().st_size) for p in paths]).encode()).hexdigest()
+    return dict(batch=a.global_batch, lr=a.lr, cfg=a.cfg, seed=a.seed, warmup=a.warmup,
+                time_weight=a.time_weight, frames=FRAMES, log_mean=LOG_MEAN, log_std=LOG_STD,
+                ema_length=.05, loss_scale=100., data=signature, gpus=a.gpus, teacher=str(a.teacher),
+                vae=str(a.vae), negative=str(a.negative))
+
+
+def load_resume(a, recipe):
+    import torch
+    latest = a.out / "latest.pt"
+    if not latest.is_file():
+        raise FileNotFoundError(f"No checkpoint at {latest}. Check --out or start a new run without --resume.")
+    ck = torch.load(latest, map_location="cpu", mmap=True, weights_only=True)
+    required = {"step", "recipe", "cursor", "names", "master", "ema", "optimizer"}
+    if not isinstance(ck, dict) or not required.issubset(ck):
+        raise ValueError(f"Expected a full training checkpoint at {latest}, not standalone weights")
+    saved = ck["recipe"]
+    saved.setdefault("time_weight", "original")  # Earlier runs predate --time-weight.
+    changes = [key for key in sorted(recipe.keys() | saved.keys()) if recipe.get(key) != saved.get(key)]
+    if changes:
+        raise ValueError(f"Resume settings differ from {latest}: {', '.join(changes)}")
+    if ck["step"] > a.steps:
+        raise ValueError(f"Checkpoint step {ck['step']} exceeds --steps {a.steps} (target total)")
+    return ck
+
+
 def train(a):
     import numpy as np
     import torch
@@ -335,12 +365,7 @@ def train(a):
         if len(selected) == 1:
             _attn_fwd.configs = selected
     paths = shards(a.data)
-    signature = hashlib.sha256(json.dumps([(p.name, p.stat().st_size) for p in paths]).encode()).hexdigest()
-    recipe = dict(batch=a.global_batch, lr=a.lr, cfg=a.cfg, seed=a.seed, warmup=a.warmup,
-                  time_weight=a.time_weight,
-                  frames=FRAMES, log_mean=LOG_MEAN, log_std=LOG_STD, ema_length=.05,
-                  loss_scale=100., data=signature, gpus=a.gpus, teacher=str(a.teacher),
-                  vae=str(a.vae), negative=str(a.negative))
+    recipe = training_recipe(a, paths)
     latest = a.out / "latest.pt"
     start, cursor = 0, (0, 0, 0)
     if rank == 0:
@@ -365,19 +390,18 @@ def train(a):
     opt = torch.optim.AdamW(master, lr=a.lr, betas=(0., .999), weight_decay=.01, eps=1e-8, fused=True)
     power = float(np.roots([1, 7, 16 - .05**-2, 12 - .05**-2]).real.max()) + 1
     if a.resume:
-        ck = torch.load(latest, map_location="cpu", mmap=True, weights_only=True)
-        ck["recipe"].setdefault("time_weight", "original")
-        if ck["recipe"] != recipe or ck["names"] != names:
-            raise ValueError("Resume requires the same model, data, training settings and GPU count")
+        ck = load_resume(a, recipe)
+        if ck["names"] != names:
+            raise ValueError("Model parameters differ from the saved checkpoint")
         start, cursor = ck["step"], ck["cursor"]
-        if start > a.steps:
-            raise ValueError("Checkpoint is newer than requested --steps")
         with torch.no_grad():
             torch._foreach_copy_(master, ck["master"])
             torch._foreach_copy_(weights, master)
             torch._foreach_copy_(ema, ck["ema"])
         opt.load_state_dict(ck["optimizer"])
         del ck
+        if rank == 0:
+            print(f"Restored model, AdamW, EMA and data cursor from {latest} at step {start}", flush=True)
     stream = Stream(paths, a.seed, rank, a.gpus, cursor)
     vae = Wan2pt1VAEInterface(vae_pth=str(a.vae))
     neg = torch.load(a.negative, map_location="cpu", weights_only=True).view(1, 512, 4096).cuda().bfloat16()
@@ -435,6 +459,7 @@ def train(a):
             if rank == 0:
                 atomic_save(dict(step=k+1, recipe=recipe, cursor=stream.cursor(), names=names,
                                  master=[p.detach() for p in master], ema=ema, optimizer=opt.state_dict()), latest)
+                print(f"Saved {latest} at step {k+1}", flush=True)
             if a.gpus > 1:
                 dist.barrier()
     if rank == 0:
@@ -480,11 +505,11 @@ def preflight(a):
     files = []
     if training:
         print(f"Teacher: {a.teacher}\nVAE: {a.vae}\nNegative embedding: {a.negative}", flush=True)
+        print(f"Training log: {a.out / 'train.jsonl'}\nCheckpoint: {a.out / 'latest.pt'} "
+              f"(every {a.save_every} updates and at completion)\nFinal EMA: {a.ema}", flush=True)
         files += [a.teacher, a.negative]
-        if a.resume:
-            files.append(a.out / "latest.pt")
-        elif not a.check and any((a.out / n).exists() for n in ("latest.pt", "ema.pth", "train.jsonl")):
-            raise FileExistsError("Use --resume or a different --out to keep the existing run.")
+        if not a.resume and not a.check and any((a.out / n).exists() for n in ("latest.pt", "ema.pth", "train.jsonl")):
+            raise FileExistsError("Use --resume with a saved latest.pt or choose a fresh --out.")
     if training or sampling:
         files += [a.vae]
     if sampling:
@@ -499,7 +524,13 @@ def preflight(a):
                                 ". Use --stage train if evaluation assets are not ready.")
     if training:
         paths = shards(a.data)
-        stream = Stream(paths, a.seed, 0, a.gpus)
+        cursor = (0, 0, 0)
+        if a.resume:
+            ck = load_resume(a, training_recipe(a, paths))
+            cursor = ck["cursor"]
+            print(f"Resume: {ck['step']}/{a.steps} updates complete, {a.steps - ck['step']} remaining", flush=True)
+            del ck
+        stream = Stream(paths, a.seed, 0, a.gpus, cursor)
         z, e = stream.take()
         stream.handle.close()
         neg = torch.load(a.negative, map_location="cpu", weights_only=True)
